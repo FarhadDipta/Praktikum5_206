@@ -1,301 +1,425 @@
-const express = require('express')
-const path = require('path')
-const crypto = require('crypto')
-const { Sequelize, DataTypes } = require('sequelize')
-const app = express()
-const port = 3000
+const express = require('express');
+const crypto = require('crypto');
+const path = require('path');
+const mysql = require('mysql2/promise');
 
-// Middleware untuk parse JSON
-app.use(express.json())
+const app = express();
+const PORT = 3000;
 
-// Serve static files
-app.use(express.static(path.join(__dirname, 'public')))
+const dbConfig = {
+    host: 'localhost',      
+    port: 3307,             
+    user: 'root',           
+    password: 'Farhaddipta01',           
+    database: 'api_key_management',  
+    waitForConnections: true,
+    connectionLimit: 10,
+    queueLimit: 0
+};
+const pool = mysql.createPool(dbConfig);
 
-// Store data (in-memory for users; API keys persisted with Sequelize)
-const users = new Map()
-
-// Initialize Sequelize (SQLite)
-const sequelize = new Sequelize({
-  dialect: 'sqlite',
-  storage: path.join(__dirname, 'database.sqlite'),
-  logging: false
-})
-
-// Define ApiKey model
-const ApiKey = sequelize.define('ApiKey', {
-  id: {
-    type: DataTypes.STRING,
-    primaryKey: true
-  },
-  name: {
-    type: DataTypes.STRING,
-    allowNull: true
-  },
-  key: {
-    type: DataTypes.TEXT,
-    allowNull: false
-  },
-  createdAt: {
-    type: DataTypes.DATE,
-    allowNull: false
-  },
-  status: {
-    type: DataTypes.STRING,
-    allowNull: false,
-    defaultValue: 'active'
-  }
-}, {
-  tableName: 'api_keys',
-  timestamps: false
-})
-
-// Hash password dengan crypto
-function hashPassword(password) {
-  const salt = crypto.randomBytes(16).toString('hex')
-  const hash = crypto.pbkdf2Sync(password, salt, 1000, 64, 'sha512').toString('hex')
-  return salt + ':' + hash
+async function testConnection() {
+    try {
+        const connection = await pool.getConnection();
+        console.log('✓ Database connected successfully!');
+        connection.release();
+    } catch (error) {
+        console.error('✗ Database connection failed:', error.message);
+        console.log('Please check your database configuration in index.js');
+    }
 }
 
-// Verify password
-function verifyPassword(password, storedHash) {
-  const parts = storedHash.split(':')
-  const salt = parts[0]
-  const hash = parts[1]
-  const hashVerify = crypto.pbkdf2Sync(password, salt, 1000, 64, 'sha512').toString('hex')
-  return hash === hashVerify
+async function initializeDatabase() {
+    try {
+        console.log('Initializing database tables...');
+        
+        // Create api_keys table
+        const createApiKeysTable = `
+            CREATE TABLE IF NOT EXISTS api_keys (
+                id VARCHAR(64) PRIMARY KEY,
+                username VARCHAR(100) NOT NULL,
+                api_name VARCHAR(255) NOT NULL,
+                api_key TEXT NOT NULL,
+                api_secret TEXT,
+                api_hash VARCHAR(255),
+                created_at DATETIME,
+                last_used DATETIME NULL,
+                is_active BOOLEAN DEFAULT TRUE
+            )
+        `;
+        await pool.execute(createApiKeysTable);
+        console.log('✓ api_keys table created/verified');
+
+        // Create api_key_history table
+        const createHistoryTable = `
+            CREATE TABLE IF NOT EXISTS api_key_history (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                old_api_key TEXT,
+                new_api_key_id VARCHAR(64),
+                username VARCHAR(100),
+                api_name VARCHAR(255),
+                reason VARCHAR(255),
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        `;
+        await pool.execute(createHistoryTable);
+        console.log('✓ api_key_history table created/verified');
+
+        // Create api_key_logs table
+        const createLogsTable = `
+            CREATE TABLE IF NOT EXISTS api_key_logs (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                api_key_id VARCHAR(64),
+                activity_type VARCHAR(50),
+                ip_address VARCHAR(45),
+                user_agent TEXT,
+                endpoint VARCHAR(255),
+                status VARCHAR(50),
+                message TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        `;
+        await pool.execute(createLogsTable);
+        console.log('✓ api_key_logs table created/verified');
+
+        console.log('✓ All tables initialized successfully!');
+    } catch (error) {
+        console.error('✗ Error initializing database:', error.message);
+    }
 }
 
-// Generate token
-function generateToken() {
-  return crypto.randomBytes(32).toString('hex')
+testConnection();
+initializeDatabase();
+
+// Middleware
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+app.use(express.static('public'));
+
+function generateApiKey() {
+    return crypto.randomBytes(32).toString('hex');
 }
 
-// Home route
-app.get('/', (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'index.html'))
-})
+function generateApiSecret() {
+    return crypto.randomBytes(64).toString('base64');
+}
 
-// Generate API Key
+function hashApiKey(apiKey) {
+    return crypto.createHash('sha256').update(apiKey).digest('hex');
+}
+
+function generateId() {
+    return crypto.randomUUID();
+}
+
 app.post('/api/generate-key', async (req, res) => {
-  try {
-    const apiName = req.body.apiName
-    const apiKey = 'sk_' + crypto.randomBytes(32).toString('hex')
-    const keyId = crypto.randomBytes(8).toString('hex')
+    const { username, apiName } = req.body;
+    
+    if (!username) {
+        return res.status(400).json({ 
+            success: false, 
+            message: 'Username diperlukan' 
+        });
+    }
 
-    const createdAt = new Date()
+    if (!apiName) {
+        return res.status(400).json({ 
+            success: false, 
+            message: 'Nama API diperlukan' 
+        });
+    }
 
-    // Persist to database
-    const created = await ApiKey.create({
-      id: keyId,
-      name: apiName || `API Key ${createdAt.toLocaleDateString()}`,
-      key: apiKey,
-      createdAt: createdAt,
-      status: 'active'
-    })
+    try {
+        const apiKey = generateApiKey();
+        const apiSecret = generateApiSecret();
+        const apiId = generateId();
+        const apiHash = hashApiKey(apiKey);
+        const timestamp = new Date();
+        
+        // Insert ke database
+        const query = `
+            INSERT INTO api_keys (id, username, api_name, api_key, api_secret, api_hash, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        `;
+        
+        await pool.execute(query, [apiId, username, apiName, apiKey, apiSecret, apiHash, timestamp]);
 
-    res.json({
-      success: true,
-      message: 'API Key berhasil dibuat',
-      data: {
-        id: created.id,
-        name: created.name,
-        apiKey: created.key,
-        createdAt: created.createdAt,
-        status: created.status
-      }
-    })
-  } catch (error) {
-    console.error('generate-key error:', error)
-    res.status(500).json({success: false, message: 'Error saat membuat API Key', error: error.message})
-  }
-})
+        // Log aktivitas
+        await logActivity(apiId, 'created', req.ip, req.get('user-agent'), null, 'success', 'API Key created');
 
-// Get all keys
+        res.json({
+            success: true,
+            apiId: apiId,
+            apiKey: apiKey,
+            apiSecret: apiSecret,
+            username: username,
+            apiName: apiName,
+            createdAt: timestamp,
+            note: 'Simpan API Key dan Secret dengan aman. Secret tidak dapat dilihat kembali.'
+        });
+    } catch (error) {
+        console.error('Error generating API key:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Gagal membuat API key: ' + error.message
+        });
+    }
+});
+
+// Endpoint untuk validasi API key
+app.post('/api/validate-key', async (req, res) => {
+    const { apiKey } = req.body;
+    
+    if (!apiKey) {
+        return res.status(400).json({ 
+            success: false, 
+            message: 'API Key diperlukan' 
+        });
+    }
+
+    try {
+        const query = 'SELECT * FROM api_keys WHERE api_key = ? AND is_active = TRUE';
+        const [rows] = await pool.execute(query, [apiKey]);
+        
+        if (rows.length > 0) {
+            const keyData = rows[0];
+            
+            // Update last used
+            await pool.execute('UPDATE api_keys SET last_used = NOW() WHERE api_key = ?', [apiKey]);
+            
+            // Log aktivitas
+            await logActivity(keyData.id, 'validated', req.ip, req.get('user-agent'), null, 'success', 'API Key validated');
+            
+            return res.json({
+                success: true,
+                message: 'API Key valid',
+                data: {
+                    username: keyData.username,
+                    apiName: keyData.api_name,
+                    createdAt: keyData.created_at,
+                    lastUsed: keyData.last_used
+                }
+            });
+        } else {
+            return res.status(401).json({
+                success: false,
+                message: 'API Key tidak valid atau tidak aktif'
+            });
+        }
+    } catch (error) {
+        console.error('Error validating API key:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Gagal memvalidasi API key: ' + error.message
+        });
+    }
+});
+
+// Endpoint untuk mendapatkan semua API keys
 app.get('/api/keys', async (req, res) => {
-  try {
-    const rows = await ApiKey.findAll({ order: [['createdAt', 'DESC']] })
-    const keys = rows.map(key => ({
-      id: key.id,
-      name: key.name,
-      keyPreview: key.key.substring(0, 10) + '...' + key.key.substring(key.key.length - 4),
-      createdAt: key.createdAt,
-      status: key.status
-    }))
-    res.json({success: true, data: keys, total: keys.length})
-  } catch (error) {
-    console.error('get /api/keys error:', error)
-    res.status(500).json({success: false, message: 'Error saat mengambil daftar API Keys', error: error.message})
-  }
-})
+    try {
+        const query = 'SELECT * FROM api_keys ORDER BY created_at DESC';
+        const [rows] = await pool.execute(query);
+        
+        const keysArray = rows.map(row => ({
+            id: row.id,
+            apiKey: row.api_key,
+            username: row.username,
+            apiName: row.api_name,
+            hash: row.api_hash,
+            createdAt: row.created_at,
+            lastUsed: row.last_used,
+            isActive: row.is_active
+        }));
+        
+        res.json({
+            success: true,
+            count: keysArray.length,
+            keys: keysArray
+        });
+    } catch (error) {
+        console.error('Error fetching API keys:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Gagal mengambil data API keys: ' + error.message
+        });
+    }
+});
 
-// Register user
-app.post('/api/register', (req, res) => {
-  try {
-    const email = req.body.email
-    const password = req.body.password
-    const name = req.body.name
+// Endpoint untuk regenerate API key (ganti key, nama tetap)
+app.post('/api/regenerate-key', async (req, res) => {
+    const { oldApiKey } = req.body;
     
-    if (!email || !password || !name) {
-      return res.status(400).json({success: false, message: 'Email, password, dan name diperlukan'})
+    if (!oldApiKey) {
+        return res.status(400).json({ 
+            success: false, 
+            message: 'API Key lama diperlukan' 
+        });
     }
-    
-    let userExists = false
-    for (let user of users.values()) {
-      if (user.email === email) {
-        userExists = true
-        break
-      }
-    }
-    
-    if (userExists) {
-      return res.status(400).json({success: false, message: 'Email sudah terdaftar'})
-    }
-    
-    const userId = crypto.randomBytes(8).toString('hex')
-    const hashedPassword = hashPassword(password)
-    
-    const userData = {
-      id: userId,
-      email: email,
-      name: name,
-      password: hashedPassword,
-      createdAt: new Date().toISOString(),
-      verified: false
-    }
-    
-    users.set(userId, userData)
-    
-    res.json({
-      success: true,
-      message: 'Registrasi berhasil',
-      data: {id: userId, email: email, name: name, createdAt: userData.createdAt}
-    })
-  } catch (error) {
-    res.status(500).json({success: false, message: 'Error', error: error.message})
-  }
-})
 
-// Login user
-app.post('/api/login', (req, res) => {
-  try {
-    const email = req.body.email
-    const password = req.body.password
-    
-    if (!email || !password) {
-      return res.status(400).json({success: false, message: 'Email dan password diperlukan'})
-    }
-    
-    let user = null
-    for (let u of users.values()) {
-      if (u.email === email) {
-        user = u
-        break
-      }
-    }
-    
-    if (!user || !verifyPassword(password, user.password)) {
-      return res.status(401).json({success: false, message: 'Email atau password salah'})
-    }
-    
-    const token = generateToken()
-    
-    res.json({
-      success: true,
-      message: 'Login berhasil',
-      data: {id: user.id, email: user.email, name: user.name, token: token, loginAt: new Date().toISOString()}
-    })
-  } catch (error) {
-    res.status(500).json({success: false, message: 'Error', error: error.message})
-  }
-})
+    try {
+        // Cari data key lama
+        const [rows] = await pool.execute('SELECT * FROM api_keys WHERE api_key = ?', [oldApiKey]);
+        
+        if (rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: 'API Key tidak ditemukan'
+            });
+        }
 
-// Get all users
-app.get('/api/users', (req, res) => {
-  try {
-    const allUsers = Array.from(users.values()).map(user => ({
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      createdAt: user.createdAt,
-      verified: user.verified
-    }))
-    res.json({success: true, data: allUsers, total: allUsers.length})
-  } catch (error) {
-    res.status(500).json({success: false, message: 'Error', error: error.message})
-  }
-})
+        const oldKeyData = rows[0];
 
-// Encrypt data
-app.post('/api/encrypt', (req, res) => {
-  try {
-    const data = req.body.data
-    const algorithm = req.body.algorithm || 'aes-256-cbc'
-    
-    if (!data) {
-      return res.status(400).json({success: false, message: 'Data diperlukan'})
+        // Generate new key
+        const newApiKey = generateApiKey();
+        const newApiSecret = generateApiSecret();
+        const newApiId = generateId();
+        const newApiHash = hashApiKey(newApiKey);
+        const timestamp = new Date();
+        
+        // Insert new key
+        const insertQuery = `
+            INSERT INTO api_keys (id, username, api_name, api_key, api_secret, api_hash, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        `;
+        await pool.execute(insertQuery, [newApiId, oldKeyData.username, oldKeyData.api_name, newApiKey, newApiSecret, newApiHash, timestamp]);
+
+        // Insert history
+        const historyQuery = `
+            INSERT INTO api_key_history (old_api_key, new_api_key_id, username, api_name, reason)
+            VALUES (?, ?, ?, ?, ?)
+        `;
+        await pool.execute(historyQuery, [oldApiKey, newApiId, oldKeyData.username, oldKeyData.api_name, 'User requested regeneration']);
+
+        // Delete old key
+        await pool.execute('DELETE FROM api_keys WHERE api_key = ?', [oldApiKey]);
+
+        // Log aktivitas
+        await logActivity(newApiId, 'regenerated', req.ip, req.get('user-agent'), null, 'success', 'API Key regenerated');
+
+        res.json({
+            success: true,
+            oldApiKey: oldApiKey,
+            newApiKey: newApiKey,
+            newApiSecret: newApiSecret,
+            username: oldKeyData.username,
+            apiName: oldKeyData.api_name,
+            createdAt: timestamp,
+            note: 'API Key berhasil di-regenerate. Simpan Key dan Secret yang baru.'
+        });
+    } catch (error) {
+        console.error('Error regenerating API key:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Gagal regenerate API key: ' + error.message
+        });
     }
-    
-    const iv = crypto.randomBytes(16)
-    const key = crypto.scryptSync(process.env.SECRET_KEY || 'default-secret-key', 'salt', 32)
-    const cipher = crypto.createCipheriv(algorithm, key, iv)
-    
-    let encrypted = cipher.update(data, 'utf8', 'hex')
-    encrypted += cipher.final('hex')
-    
-    res.json({
-      success: true,
-      message: 'Data berhasil dienkripsi',
-      data: {encrypted: encrypted, iv: iv.toString('hex'), algorithm: algorithm}
-    })
-  } catch (error) {
-    res.status(400).json({success: false, message: 'Error', error: error.message})
-  }
-})
+});
 
-// Hash data
-app.post('/api/hash', (req, res) => {
-  try {
-    const data = req.body.data
-    const algorithm = req.body.algorithm || 'sha256'
+// Endpoint untuk delete API key
+app.delete('/api/delete-key', async (req, res) => {
+    const { apiKey } = req.body;
     
-    if (!data) {
-      return res.status(400).json({success: false, message: 'Data diperlukan'})
+    if (!apiKey) {
+        return res.status(400).json({ 
+            success: false, 
+            message: 'API Key diperlukan' 
+        });
     }
-    
-    const hash = crypto.createHash(algorithm)
-    hash.update(data)
-    const hashedData = hash.digest('hex')
-    
-    res.json({
-      success: true,
-      message: 'Data berhasil di-hash',
-      data: {original: data, hash: hashedData, algorithm: algorithm}
-    })
-  } catch (error) {
-    res.status(400).json({success: false, message: 'Error', error: error.message})
-  }
-})
 
-// Fallback
-app.use((req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'index.html'))
-})
+    try {
+        // Cari data key
+        const [rows] = await pool.execute('SELECT * FROM api_keys WHERE api_key = ?', [apiKey]);
+        
+        if (rows.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: 'API Key tidak ditemukan'
+            });
+        }
 
-// Start server
-// Sync database and start server
-sequelize.sync().then(() => {
-  app.listen(port, () => {
-    console.log('🚀 Server berjalan di http://localhost:' + port)
-    console.log('📄 Database synced (SQLite)')
-    console.log('\n📋 Available endpoints:')
-    console.log('   POST /api/generate-key - Generate API key')
-    console.log('   GET  /api/keys - Get all keys')
-    console.log('   POST /api/register - Register user')
-    console.log('   POST /api/login - Login user')
-    console.log('   GET  /api/users - Get all users')
-    console.log('   POST /api/encrypt - Encrypt data')
-    console.log('   POST /api/hash - Hash data')
-  })
-}).catch(err => {
-  console.error('Failed to sync database:', err)
-})
+        const keyData = rows[0];
+
+        // Log aktivitas sebelum delete
+        await logActivity(keyData.id, 'deleted', req.ip, req.get('user-agent'), null, 'success', 'API Key deleted');
+
+        // Delete key
+        await pool.execute('DELETE FROM api_keys WHERE api_key = ?', [apiKey]);
+
+        return res.json({
+            success: true,
+            message: 'API Key berhasil dihapus'
+        });
+    } catch (error) {
+        console.error('Error deleting API key:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Gagal menghapus API key: ' + error.message
+        });
+    }
+});
+
+// Protected endpoint example
+app.get('/api/protected-data', async (req, res) => {
+    const apiKey = req.headers['x-api-key'];
+    
+    if (!apiKey) {
+        return res.status(401).json({
+            success: false,
+            message: 'API Key tidak ditemukan di header'
+        });
+    }
+
+    try {
+        const query = 'SELECT * FROM api_keys WHERE api_key = ? AND is_active = TRUE';
+        const [rows] = await pool.execute(query, [apiKey]);
+        
+        if (rows.length > 0) {
+            const keyData = rows[0];
+            
+            // Update last used
+            await pool.execute('UPDATE api_keys SET last_used = NOW() WHERE api_key = ?', [apiKey]);
+            
+            // Log aktivitas
+            await logActivity(keyData.id, 'used', req.ip, req.get('user-agent'), '/api/protected-data', 'success', 'Accessed protected endpoint');
+            
+            return res.json({
+                success: true,
+                message: 'Akses diberikan',
+                data: {
+                    message: 'Ini adalah data yang dilindungi',
+                    user: keyData.username,
+                    timestamp: new Date().toISOString()
+                }
+            });
+        } else {
+            return res.status(401).json({
+                success: false,
+                message: 'API Key tidak valid'
+            });
+        }
+    } catch (error) {
+        console.error('Error accessing protected data:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Gagal mengakses data: ' + error.message
+        });
+    }
+});
+
+// Helper function untuk logging aktivitas
+async function logActivity(apiKeyId, activityType, ipAddress, userAgent, endpoint, status, message) {
+    try {
+        const query = `
+            INSERT INTO api_key_logs (api_key_id, activity_type, ip_address, user_agent, endpoint, status, message)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        `;
+        await pool.execute(query, [apiKeyId, activityType, ipAddress, userAgent, endpoint, status, message]);
+    } catch (error) {
+        console.error('Error logging activity:', error);
+    }
+}
+
+app.listen(PORT, () => {
+    console.log(`Server berjalan di http://localhost:${PORT}`);
+});
